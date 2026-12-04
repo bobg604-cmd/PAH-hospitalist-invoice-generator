@@ -102,10 +102,16 @@ that choice applies to every reporting period until you set the tab back to
 The app uses these rules:
 
 - regular day/team shifts are `07:00-17:00`
-- `ADMIT` shifts are billed as `11:00-17:00`
+- `Daytime Admission` shifts are billed as `07:00-17:00`, `Non-Scheduled`, noted as `Admission Shift Pilot`
+- `ADMIT` shifts are billed as `11:00-17:00`, `Scheduled`
+- a part shift uses the hours written beside your name, such as `Gu 0730-1100`
+  or `Ahmed (1200-1700)`. Two people can share one line, as in
+  `Liang 0700-1500 Chang 1500-1700`, and each is billed their own hours. A cell
+  shared between people with no hours written is left blank and highlighted for
+  you to fill in
 - if a day-shift entry has `*C` after the name, such as `Grewal*C`, that day is billed as `06:30-17:30`
 - if you also worked the overnight into that same morning, the `*C` day shift starts when the overnight ends, so it is billed as `07:00-17:30` instead, because the same half hour cannot be billed twice
-- `VIRTUAL` shifts are billed as `17:00-21:00` and are `Off-Site`
+- `VIRTUAL` shifts are billed as `17:00-21:00`, `Scheduled`, and are `Off-Site`
 - clinical admin is `Off-Site` only when it follows a `VIRTUAL` shift
 - clinical admin is `On-Site` for the other supported shift types
 

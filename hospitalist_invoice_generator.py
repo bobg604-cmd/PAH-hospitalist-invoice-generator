@@ -82,6 +82,7 @@ ON_CALL_DAY_SHIFT_END = time(17, 30)
 DEFAULT_SHIFT_HOURS: dict[str, tuple[time, time]] = {
     "day": (time(7, 0), time(17, 0)),
     "day_call": (time(6, 30), time(17, 30)),
+    "daytime_admission": (time(7, 0), time(17, 0)),
     "evening": (time(17, 0), time(0, 0)),
     "overnight": (time(0, 0), time(7, 0)),
     "admit": (time(11, 0), time(17, 0)),
@@ -90,6 +91,7 @@ DEFAULT_SHIFT_HOURS: dict[str, tuple[time, time]] = {
 SHIFT_HOURS_LABELS: dict[str, str] = {
     "day": "Day shift",
     "day_call": "Day shift on-call (*C)",
+    "daytime_admission": "Daytime Admission shift",
     "evening": "Evening shift",
     "overnight": "Overnight shift",
     "admit": "ADMIT shift",
@@ -126,12 +128,18 @@ TIME_RANGE_PATTERN = re.compile(
 # Schedule cells separate the people sharing a shift with a slash, a semicolon
 # or a line break.
 SEGMENT_SPLIT_PATTERN = re.compile(r"[/;\r\n]+")
+# What may trail a time range before the next person's name on the same line,
+# as in "Johal, R. (0900-1400) Chang (0700-0900)" or "Chang (1700 - 2100 hrs)".
+TIME_RANGE_TRAILER_PATTERN = re.compile(r"\s*(?:hrs?\b\.?|hours\b)?\s*\)?", re.IGNORECASE)
+# A header that is not one word, matched after its spacing is collapsed.
+DAYTIME_ADMISSION_HEADER = "daytime admission"
 SPECIAL_HEADER_KEYS = ("admit", "virtual", "evening", "overnight")
 HEADER_SEARCH_ROWS = 40
 ADMIN_TYPE_LABELS = {
     "scheduled": "Scheduled daytime/team shifts",
     "evening": "Evening shifts",
     "overnight": "Overnight shifts",
+    "daytime_admission": "Daytime Admission shifts",
     "admit": "ADMIT shifts",
     "virtual": "VIRTUAL shifts",
 }
@@ -296,9 +304,23 @@ ADMIT_SHIFT = ShiftDefinition(
     time(11, 0),
     time(17, 0),
     "On-Site",
-    "Non-Scheduled",
+    "Scheduled",
     "Patient Care",
     ("admit",),
+)
+# The daytime admission line, 07:00-17:00, added to the schedule in December
+# 2026. It sits just left of ADMIT and is billed as Non-Scheduled, unlike ADMIT
+# and VIRTUAL. It has no fixed column in the fallback layout, so it is only read
+# when the header names it.
+DAYTIME_ADMISSION_SHIFT = ShiftDefinition(
+    -1,
+    "Daytime Admission",
+    time(7, 0),
+    time(17, 0),
+    "On-Site",
+    "Non-Scheduled",
+    "Patient Care",
+    ("daytime_admission",),
 )
 VIRTUAL_SHIFT = ShiftDefinition(
     12,
@@ -306,7 +328,7 @@ VIRTUAL_SHIFT = ShiftDefinition(
     time(17, 0),
     time(21, 0),
     "Off-Site",
-    "Non-Scheduled",
+    "Scheduled",
     "Virtual Shift",
     ("virtual",),
 )
@@ -346,9 +368,14 @@ class SchedulePlan:
     evening: ShiftDefinition | None
     overnight: ShiftDefinition | None
     detected: bool
+    daytime_admission: ShiftDefinition | None = None
 
     def named_shifts(self) -> tuple[ShiftDefinition, ...]:
-        return tuple(item for item in (self.admit, self.virtual, self.evening, self.overnight) if item)
+        return tuple(
+            item
+            for item in (self.daytime_admission, self.admit, self.virtual, self.evening, self.overnight)
+            if item
+        )
 
     def all_shifts(self) -> tuple[ShiftDefinition, ...]:
         return self.teams + self.named_shifts()
@@ -388,8 +415,12 @@ def detect_schedule_plan(rows: list[list[str]]) -> SchedulePlan | None:
             if team_match:
                 team_columns.append((int(team_match.group(1)), index))
                 continue
-            key = label.lower()
-            if key in SPECIAL_HEADER_KEYS and key not in special_columns:
+            key = " ".join(label.split()).lower()
+            if key == DAYTIME_ADMISSION_HEADER:
+                key = "daytime_admission"
+            elif key not in SPECIAL_HEADER_KEYS:
+                continue
+            if key not in special_columns:
                 special_columns[key] = index
         if not team_columns or "overnight" not in special_columns:
             continue
@@ -410,6 +441,7 @@ def detect_schedule_plan(rows: list[list[str]]) -> SchedulePlan | None:
             evening=column_for("evening", EVENING_SHIFT),
             overnight=column_for("overnight", OVERNIGHT_SHIFT),
             detected=True,
+            daytime_admission=column_for("daytime_admission", DAYTIME_ADMISSION_SHIFT),
         )
     return None
 
@@ -453,7 +485,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--clinical-admin-type",
         action="append",
         default=[],
-        help=f"Shift types eligible for one {ADMIN_MINUTES}-minute clinical admin add-on: scheduled, evening, overnight, admit, virtual.",
+        help=f"Shift types eligible for one {ADMIN_MINUTES}-minute clinical admin add-on: scheduled, evening, overnight, "
+        "daytime_admission, admit, virtual.",
     )
     parser.add_argument(
         "--clinical-admin-note",
@@ -643,7 +676,8 @@ def parse_admin_type_values(values: Iterable[str]) -> set[str]:
                 continue
             if lowered not in ADMIN_TYPE_LABELS:
                 raise ValueError(
-                    f"Unknown clinical admin shift type '{part}'. Use scheduled, evening, overnight, admit, or virtual."
+                    f"Unknown clinical admin shift type '{part}'. "
+                    "Use scheduled, evening, overnight, daytime_admission, admit, or virtual."
                 )
             result.add(lowered)
     return result
@@ -823,14 +857,31 @@ def schedule_segments(cell_value: str) -> list[str]:
     """
     segments: list[str] = []
     for raw in SEGMENT_SPLIT_PATTERN.split(cell_value):
-        piece = raw.strip()
-        if not piece:
-            continue
-        if segments and not segment_names_a_person(piece):
-            segments[-1] = f"{segments[-1]} {piece}"
-        else:
-            segments.append(piece)
+        for piece in split_after_time_ranges(raw):
+            if segments and not segment_names_a_person(piece):
+                segments[-1] = f"{segments[-1]} {piece}"
+            else:
+                segments.append(piece)
     return segments
+
+
+def split_after_time_ranges(text: str) -> list[str]:
+    """Split a line that names a second person after the first one's hours.
+
+    Part shifts are sometimes written on one line, as in
+    "Liang 0700 - 1500   Chang 1500-1700", with each name followed by its own
+    hours. The line is cut after each time range that has another name after
+    it, so every person keeps their own hours.
+    """
+    pieces: list[str] = []
+    start = 0
+    for match in TIME_RANGE_PATTERN.finditer(text):
+        end = TIME_RANGE_TRAILER_PATTERN.match(text, match.end()).end()
+        if segment_names_a_person(text[end:]):
+            pieces.append(text[start:end])
+            start = end
+    pieces.append(text[start:])
+    return [piece.strip() for piece in pieces if piece.strip()]
 
 
 def segment_names_a_person(segment: str) -> bool:
@@ -910,8 +961,10 @@ def row_matches_aliases(row_value: str, aliases: list[str]) -> bool:
 def shift_note_for_definition(definition: ShiftDefinition, plan: SchedulePlan) -> str | None:
     if definition in plan.teams:
         return definition.label
+    if definition is plan.daytime_admission:
+        return "Admission Shift Pilot"
     if definition is plan.admit:
-        return "Admit Pilot"
+        return None
     if definition is plan.virtual:
         return "Virtual"
     if definition is plan.evening:
@@ -1053,6 +1106,7 @@ def parse_master_schedule(
     required_length = plan.required_row_length()
     day_start, day_end = shift_hours["day"]
     day_call_start, day_call_end = shift_hours["day_call"]
+    daytime_admission_hours = shift_hours["daytime_admission"]
     admit_start, admit_end = shift_hours["admit"]
     virtual_start, virtual_end = shift_hours["virtual"]
     overnight_start, overnight_end = shift_hours["overnight"]
@@ -1088,7 +1142,9 @@ def parse_master_schedule(
         )
         overnight_match = row_matches_aliases(overnight_text, aliases)
 
-        day_definitions = list(plan.teams) + [item for item in (plan.admit, plan.virtual) if item]
+        day_definitions = list(plan.teams) + [
+            item for item in (plan.daytime_admission, plan.admit, plan.virtual) if item
+        ]
         for definition in day_definitions:
             cell_value = row[definition.column_index].strip()
             if not row_matches_aliases(cell_value, aliases):
@@ -1098,6 +1154,8 @@ def parse_master_schedule(
                 default_interval = (day_start, day_end)
                 if on_call:
                     default_interval = (day_call_start, day_call_end)
+            elif definition is plan.daytime_admission:
+                default_interval = daytime_admission_hours
             elif definition is plan.admit:
                 default_interval = (admit_start, admit_end)
             elif definition is plan.virtual:
@@ -2310,6 +2368,7 @@ def render_form(
           <label class="check"><input type="checkbox" name="clinical_admin_type" value="scheduled"{checked('scheduled')}>Scheduled / Team</label>
           <label class="check"><input type="checkbox" name="clinical_admin_type" value="evening"{checked('evening')}>Evening</label>
           <label class="check"><input type="checkbox" name="clinical_admin_type" value="overnight"{checked('overnight')}>Overnight</label>
+          <label class="check"><input type="checkbox" name="clinical_admin_type" value="daytime_admission"{checked('daytime_admission')}>Daytime Admission</label>
           <label class="check"><input type="checkbox" name="clinical_admin_type" value="admit"{checked('admit')}>ADMIT</label>
           <label class="check"><input type="checkbox" name="clinical_admin_type" value="virtual"{checked('virtual')}>VIRTUAL</label>
         </div>
@@ -2445,7 +2504,8 @@ def render_form(
         "<p>Day shift hours are used for regular team shifts (Team 1 through Team 9).</p>"
         "<p>Day shift on-call hours apply only when the schedule entry is marked with <code>*C</code> after the name.</p>"
         "<p>Evening hours act as a fallback: if the schedule cell specifies a time range (e.g. <code>1700-2300</code>), that explicit range is used instead.</p>"
-        "<p>ADMIT and VIRTUAL shifts use these hours unless the cell itself specifies otherwise.</p>"
+        "<p>Daytime Admission, ADMIT and VIRTUAL shifts use these hours unless the cell itself specifies otherwise, "
+        "such as <code>Gu 0730-1100</code> for a part shift.</p>"
         "</section>"
     )
 
