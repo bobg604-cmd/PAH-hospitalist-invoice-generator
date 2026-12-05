@@ -67,11 +67,10 @@ CURRENT_TEMPLATE_FIRST_PERIOD = (2026, 10)
 AUTO_TEMPLATE_CHOICE = "__auto__"
 START_ROW = 18
 END_ROW = 217
-ADMIN_MINUTES = 30
+ADMIN_MINUTES = 15
 DEFAULT_CLINICAL_ADMIN_NOTE = "filling invoices and handover to on call physicians"
-# After a night shift handover, which has its own row, the clinical admin is a
-# shorter spell of filling invoices.
-ADMIN_AFTER_HANDOVER_MINUTES = 15
+# After a night shift handover, which has its own row, the clinical admin note
+# drops the mention of handover.
 ADMIN_AFTER_HANDOVER_NOTE = "filling invoices"
 # Rows whose hours the schedule does not state are written blank and shaded, so
 # the physician can see at a glance which times still need typing in.
@@ -143,16 +142,16 @@ ADMIN_TYPE_LABELS = {
     "admit": "ADMIT shifts",
     "virtual": "VIRTUAL shifts",
 }
-# Optional unscheduled clinical admin beyond the 30-minute add-on. The evening
+# Optional unscheduled clinical admin beyond the 15-minute add-on. The evening
 # handover sits right before the shift starts and the night handover right
 # after it ends; either is left off when the physician is already on shift then.
-HANDOVER_MINUTES = 30
+HANDOVER_MINUTES = 15
 # A stretch of team day shifts is handed over at a fixed evening time: the day
 # before the stretch starts, and on its last day.
 TEAM_HANDOVER_START = time(18, 0)
 TEAM_HANDOVER_END = time(19, 0)
 # When the physician is on an evening shift at 18:00-19:00, the team handover
-# moves to the hour before it, leaving 16:30-17:00 free for the evening
+# moves to the hour before it, leaving 16:45-17:00 free for the evening
 # shift's own handover. When it is a VIRTUAL shift instead, the handover moves
 # to after it.
 TEAM_HANDOVER_BEFORE_EVENING = (time(15, 30), time(16, 30))
@@ -1454,7 +1453,6 @@ def build_invoice_rows(
         place(shift)
         shift_start, shift_end = actual_interval(shift)
         admin_start = shift_end
-        admin_minutes = ADMIN_MINUTES
         note = admin_note
 
         minutes, side, label = handover_for(shift, extras)
@@ -1479,12 +1477,11 @@ def build_invoice_rows(
                     source_cell=shift.source_cell,
                 )
                 if side == "after":
-                    # The clinical admin follows the handover, not the shift, and
-                    # is shorter because the handover already has its own row. A
-                    # note the physician typed is kept; the default one mentions
-                    # handover, so it is swapped for plain "filling invoices".
+                    # The clinical admin follows the handover, not the shift. The
+                    # handover already has its own row, so a note the physician
+                    # typed is kept but the default one, which mentions handover,
+                    # is swapped for plain "filling invoices".
                     admin_start = window[1]
-                    admin_minutes = ADMIN_AFTER_HANDOVER_MINUTES
                     if admin_note == DEFAULT_CLINICAL_ADMIN_NOTE:
                         note = ADMIN_AFTER_HANDOVER_NOTE
 
@@ -1519,7 +1516,7 @@ def build_invoice_rows(
         if not any(category in enabled_admin_types for category in shift.admin_categories):
             continue
 
-        admin_end = admin_start + timedelta(minutes=admin_minutes)
+        admin_end = admin_start + timedelta(minutes=ADMIN_MINUTES)
         # A shift with no hours on the schedule has no known end, so there is
         # nothing to test the admin window against. The row is still created, and
         # is left blank and highlighted alongside the shift it follows.
@@ -2358,12 +2355,12 @@ def render_form(
         <div class="section-title">Clinical Admin</div>
         <p class="hint">Optional unscheduled clinical admin. A handover is left off automatically when you are already on shift at that time.</p>
         <div class="checks single">
-          <label class="check"><input type="checkbox" name="evening_handover" value="1"{flag_on_by_default('evening_handover')}><span>Evening shift handover<span class="hint">30 min, 16:30&ndash;17:00, just before each evening shift</span></span></label>
-          <label class="check"><input type="checkbox" name="night_handover" value="1"{flag_on_by_default('night_handover')}><span>Night shift handover<span class="hint">30 min, 07:00&ndash;07:30, just after each night shift</span></span></label>
+          <label class="check"><input type="checkbox" name="evening_handover" value="1"{flag_on_by_default('evening_handover')}><span>Evening shift handover<span class="hint">{HANDOVER_MINUTES} min, 16:45&ndash;17:00, just before each evening shift</span></span></label>
+          <label class="check"><input type="checkbox" name="night_handover" value="1"{flag_on_by_default('night_handover')}><span>Night shift handover<span class="hint">{HANDOVER_MINUTES} min, 07:00&ndash;07:15, just after each night shift</span></span></label>
           <label class="check"><input type="checkbox" name="team_stretch_handover" value="1"{flag('team_stretch_handover')}><span>Team day stretch handover<span class="hint">1 h, 18:00&ndash;19:00, the day before your team days start and on the last day. Moves to 15:30&ndash;16:30 if you are on an evening shift then, or 22:00&ndash;23:00 if on VIRTUAL.</span></span></label>
           <label class="check"><input type="checkbox" name="day_call_prep" value="1"{flag('day_call_prep')}><span>Day call prep<span class="hint">06:00&ndash;06:30 before each *C day: printing day lists and billing sheets</span></span></label>
         </div>
-        <p class="hint">{ADMIN_MINUTES}-minute clinical admin: checking a box adds one {ADMIN_MINUTES}-minute entry after each shift of that type. After a night shift handover it follows the handover instead, as {ADMIN_AFTER_HANDOVER_MINUTES} minutes of {ADMIN_AFTER_HANDOVER_NOTE}. If it would overlap another billed interval, it is skipped automatically.</p>
+        <p class="hint">{ADMIN_MINUTES}-minute clinical admin: checking a box adds one {ADMIN_MINUTES}-minute entry after each shift of that type. After a night shift handover it follows the handover instead (07:15&ndash;07:30), noted as {ADMIN_AFTER_HANDOVER_NOTE}. If it would overlap another billed interval, it is skipped automatically.</p>
         <div class="checks">
           <label class="check"><input type="checkbox" name="clinical_admin_type" value="scheduled"{checked('scheduled')}>Scheduled / Team</label>
           <label class="check"><input type="checkbox" name="clinical_admin_type" value="evening"{checked('evening')}>Evening</label>

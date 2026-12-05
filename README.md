@@ -39,7 +39,7 @@ The form will ask for:
 - the month and half of the month
 - whether to add handover time around evening and night shifts, team handovers
   around a run of team days, and day call prep time
-- whether to add 30 minutes of clinical admin after certain shift types
+- whether to add 15 minutes of clinical admin after certain shift types
 
 You can also add schedule aliases if your name appears in more than one way on the schedule.
 
@@ -121,10 +121,10 @@ The Clinical Admin section of the form has some optional extras. Each one is
 billed as `Non-Scheduled` `Clinical Admin`, and never overlaps time you are
 already billing.
 
-- **Evening shift handover** (ticked to start with): 30 minutes just before
-  the shift, `16:30-17:00`
-- **Night shift handover** (ticked to start with): 30 minutes just after the
-  shift, `07:00-07:30`
+- **Evening shift handover** (ticked to start with): 15 minutes just before
+  the shift, `16:45-17:00`
+- **Night shift handover** (ticked to start with): 15 minutes just after the
+  shift, `07:00-07:15`
 - **Team day stretch handover**: one hour, `18:00-19:00`, on the day before you
   start a run of team day shifts, and again on the last day of that run. If you
   are on an evening shift at that time it moves to `15:30-16:30`, leaving time
@@ -140,13 +140,13 @@ handover at 07:00. The results page lists every handover that was left off
 and why.
 
 After a night shift handover, the clinical admin follows the handover and is
-15 minutes of `filling invoices`, such as `07:30-07:45`, because the handover
+15 minutes of `filling invoices`, such as `07:15-07:30`, because the handover
 already has its own row. If you typed your own clinical admin note, that note
-is kept. With no night handover, the admin is the usual 30 minutes straight
+is kept. With no night handover, the admin is the usual 15 minutes straight
 after the shift.
 
 On the last day of a run of team days, the clinical admin stays right after the
-shift, `17:00-17:30`, and the team handover follows at `18:00-19:00`.
+shift, `17:00-17:15`, and the team handover follows at `18:00-19:00`.
 
 The app also reads the day either side of the half-month you are invoicing. That
 is how it knows whether a run of team days carries on past the 15th or the end
@@ -240,8 +240,8 @@ python .\hospitalist_invoice_generator.py `
   --period first `
   --clinical-admin-type scheduled `
   --clinical-admin-type virtual `
-  --evening-handover 30 `
-  --night-handover 30 `
+  --evening-handover 15 `
+  --night-handover 15 `
   --team-stretch-handover `
   --day-call-prep
 ```
