@@ -14,7 +14,9 @@ For most people, using this app should look like this:
 4. Open `http://127.0.0.1:8765` in your web browser.
 5. Fill in the form.
 6. Click the button to generate the invoice.
-7. Download the finished Excel file from the page.
+7. Download the finished Excel file from the page. If you worked any FLEX
+   Admission shifts there are two files to download, see `FLEX Admission And The
+   GO Surge Invoice` below.
 
 That is the main way this project is meant to be used.
 
@@ -66,6 +68,35 @@ That folder is ignored by Git, so generated invoices are not pushed to GitHub in
 
 If you host the app online, generated files are still created on the server, but they are meant to be downloaded right away rather than stored permanently.
 
+## FLEX Admission And The GO Surge Invoice
+
+FLEX Admission is the `07:00-17:00` daytime admission line. It is paid from
+temporary GO surge funding, December 1, 2026 to March 31, 2027, so Fraser Health
+wants it on its own invoice.
+
+If you worked any FLEX Admission shifts in the period, the app makes two
+workbooks in one go:
+
+- your regular invoice, with everything except the FLEX Admission shifts
+- a GO Surge invoice, with only the FLEX Admission shifts. Its file name has
+  `GO Surge` in it
+
+If you worked only FLEX Admission shifts, or none, you get just the one workbook
+that applies.
+
+FLEX Admission shifts are billed `Non-Scheduled`. Each one can bill at most 10
+hours, and they cannot bill clinical admin, so there is no box for them in the
+Clinical Admin section.
+
+Time is never billed on both invoices. For example, a night shift followed by a
+FLEX Admission shift gets no handover at 07:00.
+
+The app finds these shifts by the column header on the master schedule. It
+recognizes `Daytime Admission`, `FLEX` and `GO SURGE`.
+
+Send both invoices to the address shown on them. Encounter reporting is also
+required for the FLEX Admission shifts.
+
 ## Older Months And Archive Tabs
 
 The master Google Sheet keeps the current schedule on one tab and older months on
@@ -91,7 +122,10 @@ invoicing:
 You do not need to choose. Billing an earlier month still uses the rates that
 applied then, which is what you want when a late or corrected invoice goes in.
 
-The results page tells you which workbook the invoice was built from.
+FLEX Admission shifts always use `FHA Invoice - Hospitalist GO Surge.xlsx`,
+whatever is picked in the `Templates` tab.
+
+The results page tells you which workbook each invoice was built from.
 
 If you do pick one workbook by hand in the `Templates` tab, or upload your own,
 that choice applies to every reporting period until you set the tab back to
@@ -102,18 +136,40 @@ that choice applies to every reporting period until you set the tab back to
 The app uses these rules:
 
 - regular day/team shifts are `07:00-17:00`
-- `Daytime Admission` shifts are billed as `07:00-17:00`, `Non-Scheduled`, noted as `Admission Shift Pilot`
-- `ADMIT` shifts are billed as `11:00-17:00`, `Scheduled`
+- `Team 10` shifts are billed as `Non-Scheduled` from December 1, 2026. The other
+  teams, and Team 10 before that date, are `Scheduled`
+- `FLEX Admission` shifts are billed as `07:00-17:00`, `Non-Scheduled`, on their own GO Surge invoice
+- `ADMIT` shifts are billed as `11:00-17:00`, `Non-Scheduled`
 - a part shift uses the hours written beside your name, such as `Gu 0730-1100`
   or `Ahmed (1200-1700)`. Two people can share one line, as in
   `Liang 0700-1500 Chang 1500-1700`, and each is billed their own hours. A cell
   shared between people with no hours written is left blank and highlighted for
   you to fill in
 - if a day-shift entry has `*C` after the name, such as `Grewal*C`, that day is billed as `06:30-17:30`
-- if you also worked the overnight into that same morning, the `*C` day shift starts when the overnight ends, so it is billed as `07:00-17:30` instead, because the same half hour cannot be billed twice
-- `VIRTUAL` shifts are billed as `17:00-21:00`, `Scheduled`, and are `Off-Site`
+- the same time is never billed twice, see `No Double Billing` below
+- `VIRTUAL` shifts are billed as `17:00-21:00`, `Non-Scheduled`, and are `Off-Site`
 - clinical admin is `Off-Site` only when it follows a `VIRTUAL` shift
 - clinical admin is `On-Site` for the other supported shift types
+
+## No Double Billing
+
+No minute is billed twice, whether by two shifts, a shift and clinical admin, the
+regular and GO Surge invoices, or the invoices for two neighbouring half-months.
+
+When two of your shifts overlap, the one that started first keeps its hours and
+the later one starts when it ends:
+
+- an overnight followed by a `*C` day shift: the day shift is billed as `07:00-17:30`
+- a `*C` day shift followed by an evening shift: the evening shift is billed as `17:30-00:00`
+
+If a shift falls entirely inside another one, it is left off. That usually means
+the schedule has your name in two places at once, so check it. The results page
+lists every shift that was changed or left off, and why.
+
+As a last check, the app refuses to make an invoice if any two rows overlap.
+
+There are two things it cannot check: hours you type into the blank highlighted
+rows yourself, and an invoice you already sent that was made before this rule.
 
 ## Optional Clinical Admin
 
@@ -151,8 +207,8 @@ shift, `17:00-17:15`, and the team handover follows at `18:00-19:00`.
 The app also reads the day either side of the half-month you are invoicing. That
 is how it knows whether a run of team days carries on past the 15th or the end
 of the month, so each team handover is billed once, on the invoice for the date
-it happens. If the next or previous month is not on the same sheet tab, check
-handovers that fall on the first or last day of the period.
+it happens. If that day is on a different sheet tab, the app finds it there. If it
+is not on the schedule at all yet, the results page tells you which day to check.
 
 Every clinical admin row is dated by the day it starts, so admin after an
 evening shift is dated the next morning.
@@ -166,6 +222,10 @@ A shared shift is not a full shift, so the app does not bill it as one:
 
 - if a time is written beside your name, such as `Gu 1200-1700` or
   `Chang (0700-1200)`, that time is used
+- if your name is in the cell more than once, or has more than one time beside it,
+  every block is billed. `Ahmed (0700-0900) Johal (0900-1400) Ahmed (1400-1700)`
+  gives Ahmed two rows. It still counts as one shift, so it gets clinical admin
+  once, after the last block
 - if no time is written, the row is still created, but its start and end are left
   blank and the row is highlighted in the workbook for you to fill in
 
@@ -289,7 +349,7 @@ Typical setup:
 ### Notes For Hosting
 
 - Railway storage is not permanent, so users should download files right away.
-- The app includes both bundled templates, so past and current months both work after a fresh deploy.
+- The app includes all the bundled templates, so past months, current months and GO Surge invoices all work after a fresh deploy.
 - The app can track anonymous aggregate counts such as visits and invoice generations without storing physician names, MSP numbers, or schedule details.
 - If you want login protection later, that can be added as a separate improvement.
 
@@ -297,7 +357,7 @@ Typical setup:
 
 - `hospitalist_invoice_generator.py`: the main app
 - `Start Hospitalist Invoice App.bat`: the easiest way to launch it
-- `templates/`: bundled invoice template files, one per rate period
+- `templates/`: bundled invoice template files, one per rate period plus the GO Surge one
 - `requirements.txt`: Python dependencies for deployment
 - `Procfile`: tells Railway how to start the web app
 - `outputs`: where finished invoice files are saved

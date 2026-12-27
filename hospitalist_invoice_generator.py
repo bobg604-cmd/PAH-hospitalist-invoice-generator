@@ -60,6 +60,20 @@ DEFAULT_MASTER_URL = (
 )
 LEGACY_TEMPLATE = TEMPLATE_DIR / "FHA Invoice 2025 Hospitalist All Hours Final - 02172026.xlsx"
 CURRENT_TEMPLATE = TEMPLATE_DIR / "FHA Invoice - Hospitalist V3.xlsx"
+# FLEX Admission shifts are paid from temporary GO surge funding and must go in
+# on this workbook, never on the regular one. It has the same layout as the V3
+# workbook but its own cost codes, so it is always used for those shifts,
+# whatever is picked in the Templates tab.
+SURGE_TEMPLATE = TEMPLATE_DIR / "FHA Invoice - Hospitalist GO Surge.xlsx"
+REGULAR_INVOICE = "regular"
+SURGE_INVOICE = "surge"
+INVOICE_TITLES = {REGULAR_INVOICE: "Regular invoice", SURGE_INVOICE: "GO Surge invoice"}
+# The most a GO surge shift may bill. It cannot have clinical admin on top.
+SURGE_SHIFT_LIMIT = timedelta(hours=10)
+SURGE_INVOICE_REMINDER = (
+    "Send this invoice in separately from the regular one. Encounter reporting is also required for these shifts, "
+    "and each shift can bill at most 10 hours, with no clinical admin added."
+)
 # The department reissued the invoice workbook, with higher after-hours rates, for
 # reporting periods from October 2026 onward. Earlier periods must keep billing at
 # the old rates, so they keep using the previous workbook.
@@ -90,7 +104,7 @@ DEFAULT_SHIFT_HOURS: dict[str, tuple[time, time]] = {
 SHIFT_HOURS_LABELS: dict[str, str] = {
     "day": "Day shift",
     "day_call": "Day shift on-call (*C)",
-    "daytime_admission": "Daytime Admission shift",
+    "daytime_admission": "FLEX Admission shift",
     "evening": "Evening shift",
     "overnight": "Overnight shift",
     "admit": "ADMIT shift",
@@ -130,15 +144,15 @@ SEGMENT_SPLIT_PATTERN = re.compile(r"[/;\r\n]+")
 # What may trail a time range before the next person's name on the same line,
 # as in "Johal, R. (0900-1400) Chang (0700-0900)" or "Chang (1700 - 2100 hrs)".
 TIME_RANGE_TRAILER_PATTERN = re.compile(r"\s*(?:hrs?\b\.?|hours\b)?\s*\)?", re.IGNORECASE)
-# A header that is not one word, matched after its spacing is collapsed.
-DAYTIME_ADMISSION_HEADER = "daytime admission"
+# The FLEX Admission column, matched after its spacing is collapsed. It was first
+# headed "Daytime Admission", and may be labelled "GO SURGE" on the schedule.
+FLEX_ADMISSION_HEADER_PATTERN = re.compile(r"\b(?:daytime admission|flex|go surge)\b")
 SPECIAL_HEADER_KEYS = ("admit", "virtual", "evening", "overnight")
 HEADER_SEARCH_ROWS = 40
 ADMIN_TYPE_LABELS = {
     "scheduled": "Scheduled daytime/team shifts",
     "evening": "Evening shifts",
     "overnight": "Overnight shifts",
-    "daytime_admission": "Daytime Admission shifts",
     "admit": "ADMIT shifts",
     "virtual": "VIRTUAL shifts",
 }
@@ -160,6 +174,8 @@ TEAM_HANDOVER_AFTER_VIRTUAL = (time(22, 0), time(23, 0))
 DAY_CALL_PREP_START = time(6, 0)
 DAY_CALL_PREP_END = time(6, 30)
 DAY_CALL_PREP_NOTE = "printing day lists and billing sheets"
+# The longest run of admin that can follow a shift: a handover, then clinical admin.
+ADMIN_AFTER_SHIFT = timedelta(minutes=HANDOVER_MINUTES + ADMIN_MINUTES)
 USAGE_COUNTER_KEYS = (
     "page_views",
     "invoice_attempts",
@@ -203,6 +219,7 @@ class ShiftDefinition:
     schedule_mode: str
     service_category: str
     admin_categories: tuple[str, ...]
+    invoice: str = REGULAR_INVOICE
 
 
 @dataclass
@@ -229,6 +246,13 @@ class ShiftEntry:
     # They are not billed on this invoice, but they decide whether a handover
     # is needed and whether billed time would overlap the next invoice.
     in_period: bool = True
+    # Which workbook bills this row, REGULAR_INVOICE or SURGE_INVOICE.
+    invoice: str = REGULAR_INVOICE
+    # One shift can be worked in several blocks, such as 0700-0900 and 1400-1700.
+    # It still earns only one lot of admin: what comes before the shift goes
+    # before its first block, and what comes after goes after its last.
+    first_block: bool = True
+    last_block: bool = True
 
 
 @dataclass(frozen=True)
@@ -264,6 +288,21 @@ class GenerationOptions:
 
 
 @dataclass
+class InvoiceFile:
+    """One workbook to hand in, and the rows it bills."""
+
+    kind: str
+    template: Path
+    rows: list[ShiftEntry]
+    manual_time_messages: list[str]
+    output_path: Path | None = None
+
+    @property
+    def title(self) -> str:
+        return INVOICE_TITLES[self.kind]
+
+
+@dataclass
 class GenerationResult:
     options: GenerationOptions
     aliases_used: list[str]
@@ -271,11 +310,12 @@ class GenerationResult:
     invoice_rows: list[ShiftEntry]
     added_admin_rows: list[ShiftEntry]
     skipped_admin_messages: list[str]
-    output_path: Path | None = None
+    invoices: list[InvoiceFile]
     source_tab: str | None = None
     other_source_tabs: list[str] = field(default_factory=list)
     adjustment_messages: list[str] = field(default_factory=list)
-    manual_time_messages: list[str] = field(default_factory=list)
+    # Neighbouring days that could not be read, so could not be checked for overlaps.
+    unchecked_day_messages: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -297,29 +337,35 @@ TEAM_SHIFTS = [
     )
     for i in range(2, 11)
 ]
+# Team 10 became an unscheduled line in December 2026. It is still a team day
+# shift in every other way, and earlier months keep billing it as Scheduled.
+UNSCHEDULED_TEAMS = ("Team 10",)
+UNSCHEDULED_TEAMS_FIRST_DATE = date(2026, 12, 1)
 ADMIT_SHIFT = ShiftDefinition(
     11,
     "ADMIT",
     time(11, 0),
     time(17, 0),
     "On-Site",
-    "Scheduled",
+    "Non-Scheduled",
     "Patient Care",
     ("admit",),
 )
-# The daytime admission line, 07:00-17:00, added to the schedule in December
-# 2026. It sits just left of ADMIT and is billed as Non-Scheduled, unlike ADMIT
-# and VIRTUAL. It has no fixed column in the fallback layout, so it is only read
-# when the header names it.
+# The FLEX Admission line, 07:00-17:00, added to the schedule in December 2026 as
+# "Daytime Admission", which is still its key in saved shift hours and on the
+# command line. It is GO surge funded, so it is billed on its own invoice. It has
+# no fixed column in the fallback layout, so it is only read when the header
+# names it.
 DAYTIME_ADMISSION_SHIFT = ShiftDefinition(
     -1,
-    "Daytime Admission",
+    "FLEX Admission",
     time(7, 0),
     time(17, 0),
     "On-Site",
     "Non-Scheduled",
     "Patient Care",
-    ("daytime_admission",),
+    (),  # never earns clinical admin: the hours on the schedule are all it can bill
+    invoice=SURGE_INVOICE,
 )
 VIRTUAL_SHIFT = ShiftDefinition(
     12,
@@ -327,7 +373,7 @@ VIRTUAL_SHIFT = ShiftDefinition(
     time(17, 0),
     time(21, 0),
     "Off-Site",
-    "Scheduled",
+    "Non-Scheduled",
     "Virtual Shift",
     ("virtual",),
 )
@@ -415,7 +461,7 @@ def detect_schedule_plan(rows: list[list[str]]) -> SchedulePlan | None:
                 team_columns.append((int(team_match.group(1)), index))
                 continue
             key = " ".join(label.split()).lower()
-            if key == DAYTIME_ADMISSION_HEADER:
+            if FLEX_ADMISSION_HEADER_PATTERN.search(key):
                 key = "daytime_admission"
             elif key not in SPECIAL_HEADER_KEYS:
                 continue
@@ -458,7 +504,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--template",
         type=Path,
         default=None,
-        help="Path to an existing invoice workbook. Defaults to the bundled workbook for the reporting period.",
+        help="Path to an existing workbook for the regular invoice. Defaults to the bundled workbook for the reporting "
+        "period. FLEX Admission shifts always use the bundled GO Surge workbook.",
     )
     parser.add_argument("--master-url", default=DEFAULT_MASTER_URL, help="Google Sheets share or export URL.")
     parser.add_argument("--physician-name", help="Physician legal name for the invoice header.")
@@ -485,7 +532,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help=f"Shift types eligible for one {ADMIN_MINUTES}-minute clinical admin add-on: scheduled, evening, overnight, "
-        "daytime_admission, admit, virtual.",
+        "admit, virtual. FLEX Admission shifts cannot have one.",
     )
     parser.add_argument(
         "--clinical-admin-note",
@@ -518,7 +565,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Add 06:00-06:30 before each on-call (*C) day shift for printing day lists and billing sheets.",
     )
     parser.add_argument("--submission-date", help="Submission date in YYYY-MM-DD format. Defaults to today.")
-    parser.add_argument("--output", type=Path, help="Destination workbook path.")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help='Destination workbook path. The GO Surge invoice, if there is one, is saved beside it with " - GO Surge" '
+        "added to the name.",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Print matched shifts without writing a workbook.")
     return parser
 
@@ -671,12 +723,14 @@ def parse_admin_type_values(values: Iterable[str]) -> set[str]:
             lowered = part.lower()
             if lowered == "all":
                 return set(ADMIN_TYPE_LABELS)
-            if lowered == "none":
+            # FLEX Admission used to be a choice here. A page opened before it was
+            # taken away can still send it, and it must not add anything.
+            if lowered in ("none", "daytime_admission"):
                 continue
             if lowered not in ADMIN_TYPE_LABELS:
                 raise ValueError(
                     f"Unknown clinical admin shift type '{part}'. "
-                    "Use scheduled, evening, overnight, daytime_admission, admit, or virtual."
+                    "Use scheduled, evening, overnight, admit, or virtual."
                 )
             result.add(lowered)
     return result
@@ -805,10 +859,13 @@ def parse_clock_token(token: str) -> tuple[int, int, str | None, bool] | None:
     return hour, minute, meridiem, minutes_written
 
 
-def parse_time_expression(part: str) -> tuple[time, time] | None:
-    match = TIME_RANGE_PATTERN.search(part)
-    if not match:
-        return None
+def parse_time_expressions(part: str) -> list[tuple[time, time]]:
+    """Every time range written in a piece of a schedule cell."""
+    parsed = (parse_time_range(match) for match in TIME_RANGE_PATTERN.finditer(part))
+    return [interval for interval in parsed if interval]
+
+
+def parse_time_range(match: re.Match[str]) -> tuple[time, time] | None:
     start = parse_clock_token(match.group("start"))
     end = parse_clock_token(match.group("end"))
     if not start or not end:
@@ -904,28 +961,32 @@ class CellInterval:
     needs_manual_time: bool
 
 
-def resolve_cell_interval(
+def resolve_cell_intervals(
     cell_value: str,
     aliases: list[str],
     default_interval: tuple[time, time],
-) -> CellInterval:
-    """Work out the hours one schedule cell bills for.
+) -> list[CellInterval]:
+    """Work out the hours one schedule cell bills for, one interval per block.
 
-    A time written beside the name always wins. Failing that, a cell shared
-    between people is a split shift of unknown length, so the hours are left for
-    the physician to fill in rather than guessed at. A cell naming one person
-    keeps the usual hours for that shift type.
+    Times written beside the name always win, and a name with several blocks of
+    hours, as in "Ahmed (0700-0900) Johal (0900-1400) Ahmed (1400-1700)", gets all
+    of them. Failing that, a cell shared between people is a split shift of
+    unknown length, so the hours are left for the physician to fill in rather
+    than guessed at. A cell naming one person keeps the usual hours for that
+    shift type.
     """
-    for segment in matching_schedule_segments(cell_value, aliases):
-        parsed = parse_time_expression(segment)
-        if parsed:
-            return CellInterval(parsed[0], parsed[1], False)
-    if cell_splits_between_people(cell_value):
-        return CellInterval(default_interval[0], default_interval[1], True)
-    parsed = parse_time_expression(cell_value)
-    if parsed:
-        return CellInterval(parsed[0], parsed[1], False)
-    return CellInterval(default_interval[0], default_interval[1], False)
+    shared = cell_splits_between_people(cell_value)
+    segments = matching_schedule_segments(cell_value, aliases)
+    blocks = [block for segment in segments for block in parse_time_expressions(segment)]
+    if shared and segments == [cell_value]:
+        # The name could not be tied to one piece of a shared cell, so the later
+        # hours may well be someone else's.
+        blocks = blocks[:1]
+    if not blocks and shared:
+        return [CellInterval(*default_interval, True)]
+    if not blocks:
+        blocks = parse_time_expressions(cell_value) or [default_interval]
+    return [CellInterval(start, end, False) for start, end in dict.fromkeys(blocks)]
 
 
 def matching_schedule_segments(cell_value: str, aliases: list[str]) -> list[str]:
@@ -961,7 +1022,7 @@ def shift_note_for_definition(definition: ShiftDefinition, plan: SchedulePlan) -
     if definition in plan.teams:
         return definition.label
     if definition is plan.daytime_admission:
-        return "Admission Shift Pilot"
+        return "FLEX Admission"
     if definition is plan.admit:
         return None
     if definition is plan.virtual:
@@ -969,6 +1030,12 @@ def shift_note_for_definition(definition: ShiftDefinition, plan: SchedulePlan) -
     if definition is plan.evening:
         return "Evening"
     return None
+
+
+def schedule_mode_on(definition: ShiftDefinition, service_date: date) -> str:
+    if definition.label in UNSCHEDULED_TEAMS and service_date >= UNSCHEDULED_TEAMS_FIRST_DATE:
+        return "Non-Scheduled"
+    return definition.schedule_mode
 
 
 def months_available_in_rows(rows: list[list[str]]) -> list[tuple[int, int]]:
@@ -1026,6 +1093,8 @@ class TabSearch:
     tab_layouts: dict[str, str] = field(default_factory=dict)
     matches: list[tuple[str, list[ShiftEntry]]] = field(default_factory=list)
     error: str | None = None
+    # Every tab that was downloaded, as (title, sheet_state, rows).
+    tabs: list[tuple[str, str, list[list[str]]]] = field(default_factory=list)
 
 
 def search_all_tabs(
@@ -1050,6 +1119,7 @@ def search_all_tabs(
     except Exception as exc:  # network, permissions, or an unreadable export
         search.error = str(exc)
         return search
+    search.tabs = tabs
 
     ranked: list[tuple[int, str, list[ShiftEntry]]] = []
     for title, state, rows in tabs:
@@ -1079,42 +1149,10 @@ def overnight_note(source_date: date, includes_evening: bool = False) -> str:
     return base
 
 
-def parse_master_schedule(
-    rows: list[list[str]],
-    aliases: list[str],
-    year: int,
-    month: int,
-    period: str,
-    shift_hours: dict[str, tuple[time, time]] | None = None,
-    plan: SchedulePlan | None = None,
-    context_days: int = 0,
-) -> list[ShiftEntry]:
-    """Read the physician's shifts for one reporting period.
-
-    With context_days, shifts from that many days either side of the period are
-    returned too, marked in_period=False, so handovers and overlaps can be
-    judged across the boundary with the neighbouring invoice.
-    """
-    if shift_hours is None:
-        shift_hours = load_shift_hours()
-    if plan is None:
-        plan = detect_schedule_plan(rows) or DEFAULT_SCHEDULE_PLAN
-    period_first, period_last = period_bounds(year, month, period)
-    window_first = period_first - timedelta(days=context_days)
-    window_last = period_last + timedelta(days=context_days)
-    required_length = plan.required_row_length()
-    day_start, day_end = shift_hours["day"]
-    day_call_start, day_call_end = shift_hours["day_call"]
-    daytime_admission_hours = shift_hours["daytime_admission"]
-    admit_start, admit_end = shift_hours["admit"]
-    virtual_start, virtual_end = shift_hours["virtual"]
-    overnight_start, overnight_end = shift_hours["overnight"]
-    evening_default = shift_hours["evening"]
-
-    entries: list[ShiftEntry] = []
+def schedule_days(rows: list[list[str]], plan: SchedulePlan) -> Iterable[tuple[date, list[str]]]:
+    """Each dated row of a schedule tab, with the date it stands for."""
     current_year_month: tuple[int, int] | None = None
-    order_counter = 0
-
+    required_length = plan.required_row_length()
     for row in rows:
         if not row:
             continue
@@ -1126,20 +1164,87 @@ def parse_master_schedule(
             continue
         if not row[1].strip().isdigit():
             continue
+        yield date(current_year_month[0], current_year_month[1], int(row[1])), row
 
-        service_date = date(current_year_month[0], current_year_month[1], int(row[1]))
+
+def shift_blocks(
+    definition: ShiftDefinition,
+    intervals: list[CellInterval],
+    cell_value: str,
+    service_date: date,
+    **fields,
+) -> list[ShiftEntry]:
+    """One entry per block of hours worked in a shift, in the order they start."""
+    blocks = []
+    for interval in intervals:
+        entry_date = service_date
+        if "overnight" in definition.admin_categories and (interval.needs_manual_time or interval.start < time(12, 0)):
+            # An overnight normally bills 00:00-07:00 on the morning after the
+            # night it is scheduled for. A split overnight written as 23:00-03:00
+            # starts on the scheduled evening instead, so it stays on that date.
+            entry_date = service_date + timedelta(days=1)
+        blocks.append(
+            ShiftEntry(
+                service_date=entry_date,
+                start_time=interval.start,
+                end_time=interval.end,
+                site_mode=definition.site_mode,
+                schedule_mode=schedule_mode_on(definition, service_date),
+                service_category=definition.service_category,
+                source=definition.label,
+                admin_categories=definition.admin_categories,
+                needs_manual_time=interval.needs_manual_time,
+                source_cell=describe_schedule_cell(cell_value),
+                invoice=definition.invoice,
+                **fields,
+            )
+        )
+    blocks.sort(key=lambda block: actual_interval(block)[0])
+    for index, block in enumerate(blocks):
+        block.first_block = index == 0
+        block.last_block = index == len(blocks) - 1
+    return blocks
+
+
+def parse_master_schedule(
+    rows: list[list[str]],
+    aliases: list[str],
+    year: int,
+    month: int,
+    period: str,
+    shift_hours: dict[str, tuple[time, time]] | None = None,
+    plan: SchedulePlan | None = None,
+    context_days: int = 0,
+    window: tuple[date, date] | None = None,
+) -> list[ShiftEntry]:
+    """Read the physician's shifts for one reporting period.
+
+    With context_days, shifts from that many days either side of the period are
+    returned too, marked in_period=False, so handovers and overlaps can be
+    judged across the boundary with the neighbouring invoice. A window reads just
+    those dates instead, whether or not they fall in the period.
+    """
+    if shift_hours is None:
+        shift_hours = load_shift_hours()
+    if plan is None:
+        plan = detect_schedule_plan(rows) or DEFAULT_SCHEDULE_PLAN
+    period_first, period_last = period_bounds(year, month, period)
+    window_first, window_last = window or (
+        period_first - timedelta(days=context_days),
+        period_last + timedelta(days=context_days),
+    )
+    day_start, day_end = shift_hours["day"]
+    day_call_start, day_call_end = shift_hours["day_call"]
+    daytime_admission_hours = shift_hours["daytime_admission"]
+    admit_start, admit_end = shift_hours["admit"]
+    virtual_start, virtual_end = shift_hours["virtual"]
+
+    entries: list[ShiftEntry] = []
+
+    for service_date, row in schedule_days(rows, plan):
         if not window_first <= service_date <= window_last:
             continue
         in_period = period_first <= service_date <= period_last
-
-        evening_text = row[plan.evening.column_index].strip() if plan.evening else ""
-        overnight_text = row[plan.overnight.column_index].strip() if plan.overnight else ""
-        evening_interval = (
-            resolve_cell_interval(evening_text, aliases, evening_default)
-            if row_matches_aliases(evening_text, aliases)
-            else None
-        )
-        overnight_match = row_matches_aliases(overnight_text, aliases)
 
         day_definitions = list(plan.teams) + [
             item for item in (plan.daytime_admission, plan.admit, plan.virtual) if item
@@ -1161,74 +1266,35 @@ def parse_master_schedule(
                 default_interval = (virtual_start, virtual_end)
             else:
                 default_interval = (definition.default_start, definition.default_end)
-            interval = resolve_cell_interval(cell_value, aliases, default_interval)
-            entries.append(
-                ShiftEntry(
-                    service_date=service_date,
-                    start_time=interval.start,
-                    end_time=interval.end,
-                    site_mode=definition.site_mode,
-                    schedule_mode=definition.schedule_mode,
-                    service_category=definition.service_category,
-                    note=shift_note_for_definition(definition, plan),
-                    source=definition.label,
-                    admin_categories=definition.admin_categories,
-                    display_order=order_counter,
-                    needs_manual_time=interval.needs_manual_time,
-                    source_cell=describe_schedule_cell(cell_value),
-                    on_call=on_call,
-                    in_period=in_period,
-                )
+            intervals = resolve_cell_intervals(cell_value, aliases, default_interval)
+            entries += shift_blocks(
+                definition,
+                intervals,
+                cell_value,
+                service_date,
+                note=shift_note_for_definition(definition, plan),
+                on_call=on_call,
+                in_period=in_period,
             )
-            order_counter += 1
 
-        if evening_interval and plan.evening:
-            entries.append(
-                ShiftEntry(
-                    service_date=service_date,
-                    start_time=evening_interval.start,
-                    end_time=evening_interval.end,
-                    site_mode=plan.evening.site_mode,
-                    schedule_mode=plan.evening.schedule_mode,
-                    service_category=plan.evening.service_category,
-                    note=shift_note_for_definition(plan.evening, plan),
-                    source="Evening",
-                    admin_categories=plan.evening.admin_categories,
-                    display_order=order_counter,
-                    needs_manual_time=evening_interval.needs_manual_time,
-                    source_cell=describe_schedule_cell(evening_text),
-                    in_period=in_period,
-                )
+        for definition, default_interval, note in (
+            (plan.evening, shift_hours["evening"], "Evening"),
+            (plan.overnight, shift_hours["overnight"], overnight_note(service_date)),
+        ):
+            cell_value = row[definition.column_index].strip() if definition else ""
+            if not row_matches_aliases(cell_value, aliases):
+                continue
+            entries += shift_blocks(
+                definition,
+                resolve_cell_intervals(cell_value, aliases, default_interval),
+                cell_value,
+                service_date,
+                note=note,
+                in_period=in_period,
             )
-            order_counter += 1
 
-        if overnight_match and plan.overnight:
-            interval = resolve_cell_interval(overnight_text, aliases, (overnight_start, overnight_end))
-            # An overnight normally bills 00:00-07:00 on the morning after the
-            # night it is scheduled for. A split overnight written as 23:00-03:00
-            # starts on the scheduled evening instead, so it stays on that date.
-            entry_date = service_date + timedelta(days=1)
-            if not interval.needs_manual_time and interval.start >= time(12, 0):
-                entry_date = service_date
-            entries.append(
-                ShiftEntry(
-                    service_date=entry_date,
-                    start_time=interval.start,
-                    end_time=interval.end,
-                    site_mode=plan.overnight.site_mode,
-                    schedule_mode=plan.overnight.schedule_mode,
-                    service_category=plan.overnight.service_category,
-                    note=overnight_note(service_date),
-                    source="Overnight",
-                    admin_categories=plan.overnight.admin_categories,
-                    display_order=order_counter,
-                    needs_manual_time=interval.needs_manual_time,
-                    source_cell=describe_schedule_cell(overnight_text),
-                    in_period=in_period,
-                )
-            )
-            order_counter += 1
-
+    for order, entry in enumerate(entries):
+        entry.display_order = order
     return sorted(entries, key=lambda item: (item.service_date, item.start_time, item.display_order))
 
 
@@ -1247,56 +1313,95 @@ def overlaps_interval(candidate_start: datetime, candidate_end: datetime, occupi
     return False
 
 
-def resolve_overnight_day_overlap(
-    shifts: list[ShiftEntry],
-    context_shifts: list[ShiftEntry] | None = None,
-) -> list[str]:
-    """Stop an on-call day shift from overlapping that morning's overnight shift.
+def prevent_double_billing(shifts: list[ShiftEntry], context_shifts: list[ShiftEntry]) -> list[str]:
+    """Trim the shifts so that no minute is billed twice, on this or any other invoice.
 
-    An overnight runs to 07:00 and an on-call day shift starts at 06:30, so
-    working both bills 06:30-07:00 twice, which is not allowed. The day shift is
-    moved to start when the overnight ends, giving 07:00-17:30.
+    Shifts are taken in the order they start. One that starts before an earlier
+    shift has finished is moved to start when that shift finishes: an on-call day
+    after an overnight becomes 07:00-17:30, and an evening after an on-call day
+    becomes 17:30-00:00. One that falls entirely within an earlier shift is left
+    off. GO surge shifts are held to their limit in the same pass, because
+    trimming one changes how much of the limit it uses.
 
-    Shifts from the days either side of the period are adjusted too, so the
-    overnight on the 15th is seen by the day shift on the 16th and the other
-    way round, but only shifts billed on this invoice are reported.
+    Shifts from the days either side of the period go through the same pass, so
+    the neighbouring invoice reaches the same answer, but only changes to shifts
+    billed on this invoice are reported. Shifts whose hours are still to be
+    filled in cannot be compared, so they are left alone.
     """
-    context_shifts = context_shifts if context_shifts is not None else []
-    every_shift = list(shifts) + list(context_shifts)
-    overnight_ends: dict[date, time] = {}
-    for shift in every_shift:
-        if "overnight" not in shift.admin_categories or shift.needs_manual_time:
-            continue
-        _, end_dt = actual_interval(shift)
-        previous = overnight_ends.get(end_dt.date())
-        if previous is None or end_dt.time() > previous:
-            overnight_ends[end_dt.date()] = end_dt.time()
+    def running_order(shift: ShiftEntry) -> tuple[datetime, timedelta, int]:
+        start_dt, end_dt = actual_interval(shift)
+        return start_dt, start_dt - end_dt, shift.display_order
 
     messages: list[str] = []
-    adjusted = False
-    for shift in every_shift:
-        if "scheduled" not in shift.admin_categories or shift.needs_manual_time:
-            continue
-        overnight_end = overnight_ends.get(shift.service_date)
-        if overnight_end is None:
-            continue
-        if not shift.start_time < overnight_end < shift.end_time:
-            continue
-        original_start = shift.start_time
-        shift.start_time = overnight_end
-        adjusted = True
-        if not shift.in_period:
-            continue
-        messages.append(
-            f"{shift.service_date.isoformat()} {shift.source} now starts at "
-            f"{overnight_end.strftime('%H:%M')} instead of {original_start.strftime('%H:%M')} "
-            "so it does not overlap the overnight shift."
-        )
+    dropped: set[int] = set()
+    surge_billed: dict[date, timedelta] = {}
+    latest: ShiftEntry | None = None  # the shift running latest so far
+    for shift in sorted((item for item in shifts + context_shifts if not item.needs_manual_time), key=running_order):
+        start_dt, end_dt = actual_interval(shift)
+        label, hours = describe_shift(shift), format_window(start_dt, end_dt)
+        changes: list[str] = []
+        new_start, new_end = start_dt, end_dt
 
-    if adjusted:
-        for group in (shifts, context_shifts):
-            group.sort(key=lambda item: (item.service_date, item.start_time, item.display_order))
+        if latest and actual_interval(latest)[1] > start_dt:
+            new_start = actual_interval(latest)[1]
+            other = describe_shift(latest) + ("" if latest.in_period else ", which is on your neighbouring invoice")
+            if new_start >= end_dt:
+                changes.append(
+                    f"{label} ({hours}) is left off, because that time is already billed by {other}. "
+                    "The schedule has you on both at once, so check that both are really you."
+                )
+            else:
+                changes.append(
+                    f"{label} now starts at {new_start.strftime('%H:%M')} instead of {start_dt.strftime('%H:%M')} "
+                    f"so it does not overlap {other}."
+                )
+
+        if shift.invoice == SURGE_INVOICE and new_start < end_dt:
+            already = surge_billed.get(shift.service_date, timedelta())
+            new_end = min(end_dt, new_start + SURGE_SHIFT_LIMIT - already)
+            surge_billed[shift.service_date] = already + (new_end - new_start)
+            if new_end < end_dt:
+                changes.append(
+                    f"{label} is billed {format_window(new_start, new_end)} instead of "
+                    f"{format_window(new_start, end_dt)}, because a GO surge shift can bill at most 10 hours."
+                    if new_start < new_end
+                    else f"{label} ({hours}) is left off, because a GO surge shift can bill at most 10 hours."
+                )
+
+        if shift.in_period:
+            messages.extend(changes)
+        if new_start >= new_end:
+            dropped.add(id(shift))
+            continue
+        shift.service_date = new_start.date()
+        shift.start_time = new_start.time()
+        shift.end_time = new_end.time()
+        if latest is None or new_end > actual_interval(latest)[1]:
+            latest = shift
+
+    for group in (shifts, context_shifts):
+        group[:] = sorted(
+            (shift for shift in group if id(shift) not in dropped),
+            key=lambda item: (item.service_date, item.start_time, item.display_order),
+        )
     return messages
+
+
+def ensure_no_double_billing(rows: Iterable[ShiftEntry]) -> None:
+    """Refuse to go on if any two rows with hours overlap, whichever invoice they are on.
+
+    Overlaps are already avoided when the rows are laid out. This is the last
+    check before anything is written, so a mistake there cannot reach an invoice.
+    """
+    timed = sorted((row for row in rows if not row.needs_manual_time), key=lambda row: actual_interval(row))
+    for earlier, later in zip(timed, timed[1:]):
+        if actual_interval(later)[0] < actual_interval(earlier)[1]:
+            raise ValueError(
+                "No invoice was made, because it would have billed the same time twice: "
+                f"{describe_shift(earlier)} ({format_window(*actual_interval(earlier))}) and "
+                f"{describe_shift(later)} ({format_window(*actual_interval(later))}). "
+                "Please report this, with the month and half you were invoicing."
+            )
 
 
 def clinical_admin_site_mode(shift: ShiftEntry) -> str:
@@ -1371,7 +1476,10 @@ def build_invoice_rows(
     context_shifts: Iterable[ShiftEntry] = (),
     billing_dates: tuple[date, date] | None = None,
 ) -> tuple[list[ShiftEntry], list[ShiftEntry], list[str]]:
-    """Lay out the invoice: the shifts plus any clinical admin they earn.
+    """Lay out the billed rows: the shifts plus any clinical admin they earn.
+
+    Rows for the regular and GO surge invoices are laid out together, so that no
+    time is billed on both. Each row's `invoice` says which one it belongs to.
 
     Clinical admin is never allowed to overlap time already billed, whether a
     shift (including shifts from the days either side of the period, which go
@@ -1382,11 +1490,22 @@ def build_invoice_rows(
     Handovers and prep belong to the invoice of the shift they surround. A team
     stretch handover is not attached to a shift, so it goes on the invoice whose
     period (billing_dates) contains its date, which bills it exactly once.
+
+    The invoice for the period before may bill admin right after its last shifts,
+    whichever boxes were ticked for it, so that time is left alone here.
     """
     extras = extras or ClinicalAdminExtras()
     context_shifts = list(context_shifts)
     every_shift = list(shifts) + context_shifts
     shift_intervals = [actual_interval(shift) for shift in every_shift]
+    earlier_invoice: list[tuple[datetime, datetime]] = []
+    if billing_dates:
+        period_start = datetime.combine(billing_dates[0], time())
+        earlier_invoice.append((period_start - timedelta(days=1), period_start))
+        for shift in context_shifts:
+            if shift.service_date <= billing_dates[0]:
+                shift_end = actual_interval(shift)[1]
+                earlier_invoice.append((shift_end, shift_end + ADMIN_AFTER_SHIFT))
     added_admin_rows: list[ShiftEntry] = []
     skipped_messages: list[str] = []
     timeline: list[tuple[datetime, int, ShiftEntry]] = []
@@ -1395,7 +1514,7 @@ def build_invoice_rows(
         timeline.append((actual_interval(row)[0], len(timeline), row))
 
     def already_billed(start_dt: datetime, end_dt: datetime) -> bool:
-        occupied = shift_intervals + [actual_interval(row) for row in added_admin_rows]
+        occupied = shift_intervals + earlier_invoice + [actual_interval(row) for row in added_admin_rows]
         return overlaps_interval(start_dt, end_dt, occupied)
 
     def add_admin(start_dt: datetime, end_dt: datetime, **row_fields) -> None:
@@ -1456,7 +1575,7 @@ def build_invoice_rows(
         note = admin_note
 
         minutes, side, label = handover_for(shift, extras)
-        if minutes:
+        if minutes and (shift.first_block if side == "before" else shift.last_block):
             length = timedelta(minutes=minutes)
             if side == "before":
                 window = (shift_start - length, shift_start)
@@ -1485,7 +1604,7 @@ def build_invoice_rows(
                     if admin_note == DEFAULT_CLINICAL_ADMIN_NOTE:
                         note = ADMIN_AFTER_HANDOVER_NOTE
 
-        if extras.day_call_prep and shift.on_call:
+        if extras.day_call_prep and shift.on_call and shift.first_block:
             window = (
                 datetime.combine(shift.service_date, DAY_CALL_PREP_START),
                 datetime.combine(shift.service_date, DAY_CALL_PREP_END),
@@ -1513,7 +1632,7 @@ def build_invoice_rows(
                 last_day, "Patient handover, end of team day stretch", "the last day of", first_day, last_day
             )
 
-        if not any(category in enabled_admin_types for category in shift.admin_categories):
+        if not shift.last_block or not any(category in enabled_admin_types for category in shift.admin_categories):
             continue
 
         admin_end = admin_start + timedelta(minutes=ADMIN_MINUTES)
@@ -1596,7 +1715,7 @@ def manual_time_messages_for(rows: list[ShiftEntry]) -> list[str]:
         messages.append(
             f"{entry.service_date.isoformat()} {entry.source} is a split shift{shared_with} and the "
             "schedule does not say which hours are yours, so that row is blank and highlighted in "
-            "the workbook for you to fill in."
+            "the workbook for you to fill in. Do not enter time that another row already bills."
         )
     return messages
 
@@ -1631,14 +1750,16 @@ def default_output_path(
     month: int,
     period: str,
     site: str,
+    kind: str = REGULAR_INVOICE,
 ) -> Path:
+    suffix = " - GO Surge" if kind == SURGE_INVOICE else ""
     if output_arg:
-        return output_arg
+        return output_arg.with_name(f"{output_arg.stem}{suffix}{output_arg.suffix}")
     month_name = date(year, month, 1).strftime("%b %Y")
     period_label = "1st half" if period == "first" else "2nd half"
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", physician_name).strip("_")
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    base_name = f"{month_name} {period_label} - {safe_name} - {site}"
+    base_name = f"{month_name} {period_label} - {safe_name} - {site}{suffix}"
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     candidate = OUTPUT_DIR / f"{base_name} - {timestamp}.xlsx"
     counter = 2
@@ -1696,8 +1817,13 @@ def template_extensions() -> tuple[str, ...]:
 
 
 def list_available_templates() -> list[Path]:
+    """Workbooks that can be picked for the regular invoice."""
     ensure_template_dir()
-    templates = [path for path in TEMPLATE_DIR.iterdir() if path.is_file() and path.suffix.lower() in template_extensions()]
+    templates = [
+        path
+        for path in TEMPLATE_DIR.iterdir()
+        if path.is_file() and path.suffix.lower() in template_extensions() and path != SURGE_TEMPLATE
+    ]
     return sorted(templates, key=lambda path: path.name.lower())
 
 
@@ -1750,6 +1876,8 @@ def set_active_template(template_name: str) -> Path:
     target = TEMPLATE_DIR / Path(template_name).name
     if not target.exists():
         raise FileNotFoundError(f"Template not found: {target.name}")
+    if target == SURGE_TEMPLATE:
+        raise ValueError("The GO Surge workbook is only for FLEX Admission shifts, which already use it automatically.")
     TEMPLATE_SETTINGS_FILE.write_text(target.name, encoding="utf-8")
     return target
 
@@ -1913,37 +2041,44 @@ def retry_on_permission_error(operation, *, attempts: int = 6, delay_seconds: fl
 
 
 def print_generation_summary(result: GenerationResult) -> None:
-    print(f"Using invoice template: {result.options.template.name}")
     if result.source_tab:
         print(f"Read from workbook tab: {result.source_tab}")
         if result.other_source_tabs:
             print(f"  This month also appears on: {', '.join(result.other_source_tabs)}")
-    print(f"Matched {len(result.invoice_rows)} invoice rows.")
-    for entry in result.invoice_rows:
-        note_suffix = f" | note: {entry.note}" if entry.note else ""
-        hours = (
-            "enter time"
-            if entry.needs_manual_time
-            else f"{entry.start_time.strftime('%H:%M')}-{entry.end_time.strftime('%H:%M')}"
-        )
-        print(
-            f"  {entry.service_date.isoformat()} | {hours} | "
-            f"{entry.site_mode} | {entry.schedule_mode} | {entry.service_category} | {entry.source}{note_suffix}"
-        )
-    if result.manual_time_messages:
-        print("\nSplit shifts that need your times:")
-        for message in result.manual_time_messages:
+    for invoice in result.invoices:
+        print(f"\n{invoice.title}: {len(invoice.rows)} rows, using template {invoice.template.name}")
+        if invoice.kind == SURGE_INVOICE:
+            print(f"  {SURGE_INVOICE_REMINDER}")
+        for entry in invoice.rows:
+            note_suffix = f" | note: {entry.note}" if entry.note else ""
+            hours = (
+                "enter time"
+                if entry.needs_manual_time
+                else f"{entry.start_time.strftime('%H:%M')}-{entry.end_time.strftime('%H:%M')}"
+            )
+            print(
+                f"  {entry.service_date.isoformat()} | {hours} | "
+                f"{entry.site_mode} | {entry.schedule_mode} | {entry.service_category} | {entry.source}{note_suffix}"
+            )
+        if invoice.manual_time_messages:
+            print("  Split shifts that need your times:")
+            for message in invoice.manual_time_messages:
+                print(f"    - {message}")
+    if result.unchecked_day_messages:
+        print("\nPlease check:")
+        for message in result.unchecked_day_messages:
             print(f"  - {message}")
     if result.adjustment_messages:
-        print("\nAdjusted to avoid overlapping hours:")
+        print("\nAdjusted hours:")
         for message in result.adjustment_messages:
             print(f"  - {message}")
     if result.skipped_admin_messages:
         print("\nClinical admin skipped:")
         for message in result.skipped_admin_messages:
             print(f"  - {message}")
-    if result.output_path:
-        print(f"\nSaved invoice workbook to:\n{result.output_path}")
+    for invoice in result.invoices:
+        if invoice.output_path:
+            print(f"\nSaved {invoice.title} workbook to:\n{invoice.output_path}")
 
 
 def build_generation_options_from_args(args: argparse.Namespace) -> GenerationOptions:
@@ -2016,6 +2151,7 @@ def generate_invoice(options: GenerationOptions) -> GenerationResult:
     )
     source_tab: str | None = None
     other_source_tabs: list[str] = []
+    source_rows, tabs = master_rows, None
     if not any(entry.in_period for entry in parsed_shifts):
         # The tab the URL points at only carries the current schedule, so older
         # months live on archive tabs elsewhere in the same workbook.
@@ -2029,12 +2165,16 @@ def generate_invoice(options: GenerationOptions) -> GenerationResult:
         if search.matches:
             source_tab, parsed_shifts = search.matches[0]
             other_source_tabs = [title for title, _ in search.matches[1:]]
+            tabs = search.tabs
+            source_rows = next(rows for title, _, rows in tabs if title == source_tab)
         else:
             raise ValueError(no_shifts_message(options, aliases, master_rows, plan, search))
 
     matched_shifts = [entry for entry in parsed_shifts if entry.in_period]
     context_shifts = [entry for entry in parsed_shifts if not entry.in_period]
-    adjustment_messages = resolve_overnight_day_overlap(matched_shifts, context_shifts)
+    neighbour_shifts, unchecked_day_messages = read_missing_neighbour_days(options, aliases, source_rows, tabs)
+    context_shifts += neighbour_shifts
+    adjustment_messages = prevent_double_billing(matched_shifts, context_shifts)
 
     invoice_rows, added_admin_rows, skipped_admin_messages = build_invoice_rows(
         matched_shifts,
@@ -2044,7 +2184,7 @@ def generate_invoice(options: GenerationOptions) -> GenerationResult:
         context_shifts=context_shifts,
         billing_dates=period_bounds(options.year, options.month, options.period),
     )
-    manual_time_messages = manual_time_messages_for(invoice_rows)
+    ensure_no_double_billing(invoice_rows + context_shifts)
 
     result = GenerationResult(
         options=options,
@@ -2053,18 +2193,81 @@ def generate_invoice(options: GenerationOptions) -> GenerationResult:
         invoice_rows=invoice_rows,
         added_admin_rows=added_admin_rows,
         skipped_admin_messages=skipped_admin_messages,
+        invoices=split_into_invoices(invoice_rows, options.template),
         source_tab=source_tab,
         other_source_tabs=other_source_tabs,
         adjustment_messages=adjustment_messages,
-        manual_time_messages=manual_time_messages,
+        unchecked_day_messages=unchecked_day_messages,
     )
 
     if options.dry_run:
         return result
 
-    if not options.template.exists():
-        raise FileNotFoundError(f"Template workbook not found: {options.template}")
+    for invoice in result.invoices:
+        if not invoice.template.exists():
+            raise FileNotFoundError(f"Template workbook not found: {invoice.template}")
+    for invoice in result.invoices:
+        write_invoice_workbook(options, invoice)
+    return result
 
+
+def read_missing_neighbour_days(
+    options: GenerationOptions,
+    aliases: list[str],
+    source_rows: list[list[str]],
+    tabs: list[tuple[str, str, list[list[str]]]] | None,
+) -> tuple[list[ShiftEntry], list[str]]:
+    """Find the days either side of the period when the source tab does not have them.
+
+    The schedule moves to a new tab from time to time, which can put the day
+    before or after the period on a different tab. Without that day, time could be
+    billed on both this invoice and the neighbouring one. Returns the shifts
+    found, and a message for each day that could not be read.
+    """
+    period_first, period_last = period_bounds(options.year, options.month, options.period)
+    source_plan = detect_schedule_plan(source_rows) or DEFAULT_SCHEDULE_PLAN
+    known_days = {day for day, _ in schedule_days(source_rows, source_plan)}
+    neighbours = (period_first - timedelta(days=1), period_last + timedelta(days=1))
+    missing = [day for day in neighbours if day not in known_days]
+    if not missing:
+        return [], []
+
+    found: dict[date, list[ShiftEntry]] = {}
+    try:
+        tabs = fetch_master_tabs(options.master_url) if tabs is None else tabs
+        # Hidden tabs are usually superseded copies, so visible ones come first.
+        for _, _, rows in sorted(tabs, key=lambda tab: tab[1] != "visible"):
+            plan = detect_schedule_plan(rows)
+            days = {day for day, _ in schedule_days(rows, plan)} if plan else set()
+            for day in missing:
+                if day in days and day not in found:
+                    found[day] = parse_master_schedule(
+                        rows, aliases, options.year, options.month, options.period, plan=plan, window=(day, day)
+                    )
+    except Exception:  # network, permissions, or an unreadable tab: say so rather than fail the invoice
+        pass
+
+    messages = [
+        f"{day.isoformat()} could not be read from the schedule, so check that nothing on this invoice overlaps "
+        "a shift you work that day."
+        for day in missing
+        if day not in found
+    ]
+    return [shift for shifts in found.values() for shift in shifts], messages
+
+
+def split_into_invoices(rows: list[ShiftEntry], regular_template: Path) -> list[InvoiceFile]:
+    """Sort the billed rows into the workbooks to hand in, leaving out any with no rows."""
+    invoices: list[InvoiceFile] = []
+    for kind, template in ((REGULAR_INVOICE, regular_template), (SURGE_INVOICE, SURGE_TEMPLATE)):
+        kind_rows = [row for row in rows if row.invoice == kind]
+        if kind_rows:
+            invoices.append(InvoiceFile(kind, template, kind_rows, manual_time_messages_for(kind_rows)))
+    return invoices
+
+
+def write_invoice_workbook(options: GenerationOptions, invoice: InvoiceFile) -> None:
+    """Fill in a copy of the invoice's template and record where it was saved."""
     output_path = default_output_path(
         options.output,
         options.physician_name,
@@ -2072,10 +2275,11 @@ def generate_invoice(options: GenerationOptions) -> GenerationResult:
         options.month,
         options.period,
         options.site,
+        invoice.kind,
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        retry_on_permission_error(lambda: shutil.copy2(options.template, output_path))
+        retry_on_permission_error(lambda: shutil.copy2(invoice.template, output_path))
     except PermissionError as exc:
         raise PermissionError(
             f"Could not create the output workbook because Windows denied access to:\n{output_path}\n"
@@ -2101,7 +2305,7 @@ def generate_invoice(options: GenerationOptions) -> GenerationResult:
         submission_date=options.submission_date,
     )
     clear_invoice_rows(workbook["Invoice"])
-    write_invoice_rows(workbook["Invoice"], result.invoice_rows)
+    write_invoice_rows(workbook["Invoice"], invoice.rows)
     workbook.calculation = CalcProperties(calcMode="auto", fullCalcOnLoad=True, forceFullCalc=True)
     try:
         retry_on_permission_error(lambda: workbook.save(output_path))
@@ -2112,8 +2316,7 @@ def generate_invoice(options: GenerationOptions) -> GenerationResult:
             "If that workbook is already open in Excel, close it and try again."
         ) from exc
     recalculate_workbook_with_excel(output_path)
-    result.output_path = output_path
-    return result
+    invoice.output_path = output_path
 
 
 def month_options(selected: int | None) -> str:
@@ -2123,6 +2326,61 @@ def month_options(selected: int | None) -> str:
         selected_attr = " selected" if month_number == selected else ""
         options.append(f'<option value="{month_number}"{selected_attr}>{month_name}</option>')
     return "\n".join(options)
+
+
+def render_invoice_result(invoice: InvoiceFile) -> str:
+    """One workbook on the results page: its download link, rows and warnings."""
+    rows = []
+    for entry in invoice.rows:
+        row_class = ' class="needs-time"' if entry.needs_manual_time else ""
+        start_cell = "Enter time" if entry.needs_manual_time else entry.start_time.strftime("%H:%M")
+        end_cell = "Enter time" if entry.needs_manual_time else entry.end_time.strftime("%H:%M")
+        rows.append(
+            f"<tr{row_class}>"
+            f"<td>{entry.service_date.isoformat()}</td>"
+            f"<td>{start_cell}</td>"
+            f"<td>{end_cell}</td>"
+            f"<td>{html.escape(entry.site_mode)}</td>"
+            f"<td>{html.escape(entry.schedule_mode)}</td>"
+            f"<td>{html.escape(entry.service_category)}</td>"
+            f"<td>{html.escape(entry.note or '')}</td>"
+            "</tr>"
+        )
+    output_html = ""
+    if invoice.output_path:
+        output_name = invoice.output_path.name
+        output_html = (
+            '<p class="success">'
+            f'Workbook ready: <a href="/outputs/{quote(output_name)}">{html.escape(output_name)}</a>'
+            "</p>"
+        )
+    reminder_html = f"<p>{html.escape(SURGE_INVOICE_REMINDER)}</p>" if invoice.kind == SURGE_INVOICE else ""
+    manual_time_banner = ""
+    manual_time_html = ""
+    if invoice.manual_time_messages:
+        manual_time_banner = (
+            '<div class="alert warning"><strong>'
+            f"{len(invoice.manual_time_messages)} highlighted row(s) still need start and end times."
+            "</strong> These are split shifts the schedule did not put hours against. "
+            "Open the workbook, fill in the shaded cells, and the invoice totals will update. "
+            "Do not enter time that another row already bills."
+            "</div>"
+        )
+        manual_items = "".join(f"<li>{html.escape(message)}</li>" for message in invoice.manual_time_messages)
+        manual_time_html = f"<h4>Split Shifts That Need Your Times</h4><ul>{manual_items}</ul>"
+    return (
+        f"<h3>{html.escape(invoice.title)}</h3>"
+        f"{output_html}"
+        f"{reminder_html}"
+        f"<p>Built from <strong>{html.escape(invoice.template.name)}</strong>.</p>"
+        f"{manual_time_banner}"
+        '<div class="table-wrap"><table><thead><tr>'
+        "<th>Date</th><th>Start</th><th>End</th><th>Mode</th><th>Schedule</th><th>Category</th><th>Notes</th>"
+        "</tr></thead><tbody>"
+        f"{''.join(rows)}"
+        "</tbody></table></div>"
+        f"{manual_time_html}"
+    )
 
 
 def render_form(
@@ -2194,42 +2452,6 @@ def render_form(
 
     result_html = ""
     if result:
-        rows = []
-        for entry in result.invoice_rows:
-            row_class = ' class="needs-time"' if entry.needs_manual_time else ""
-            start_cell = "Enter time" if entry.needs_manual_time else entry.start_time.strftime("%H:%M")
-            end_cell = "Enter time" if entry.needs_manual_time else entry.end_time.strftime("%H:%M")
-            rows.append(
-                f"<tr{row_class}>"
-                f"<td>{entry.service_date.isoformat()}</td>"
-                f"<td>{start_cell}</td>"
-                f"<td>{end_cell}</td>"
-                f"<td>{html.escape(entry.site_mode)}</td>"
-                f"<td>{html.escape(entry.schedule_mode)}</td>"
-                f"<td>{html.escape(entry.service_category)}</td>"
-                f"<td>{html.escape(entry.note or '')}</td>"
-                "</tr>"
-            )
-        skipped_html = ""
-        if result.manual_time_messages:
-            manual_items = "".join(
-                f"<li>{html.escape(message)}</li>" for message in result.manual_time_messages
-            )
-            skipped_html += f"<h3>Split Shifts That Need Your Times</h3><ul>{manual_items}</ul>"
-        if result.adjustment_messages:
-            adjustment_items = "".join(f"<li>{html.escape(message)}</li>" for message in result.adjustment_messages)
-            skipped_html += f"<h3>Adjusted To Avoid Overlapping Hours</h3><ul>{adjustment_items}</ul>"
-        if result.skipped_admin_messages:
-            skipped_items = "".join(f"<li>{html.escape(message)}</li>" for message in result.skipped_admin_messages)
-            skipped_html += f"<h3>Skipped Clinical Admin</h3><ul>{skipped_items}</ul>"
-        output_html = ""
-        if result.output_path:
-            output_name = result.output_path.name
-            output_html = (
-                '<p class="success">'
-                f'Workbook ready: <a href="/outputs/{quote(output_name)}">{html.escape(output_name)}</a>'
-                "</p>"
-            )
         source_tab_html = ""
         if result.source_tab:
             also = ""
@@ -2239,28 +2461,23 @@ def render_form(
                 "<p>That month was not on the selected tab, so it was read from the archived tab "
                 f"<strong>{html.escape(result.source_tab)}</strong>.{also}</p>"
             )
-        manual_time_banner = ""
-        if result.manual_time_messages:
-            manual_time_banner = (
-                '<div class="alert warning"><strong>'
-                f"{len(result.manual_time_messages)} highlighted row(s) still need start and end times."
-                "</strong> These are split shifts the schedule did not put hours against. "
-                "Open the workbook, fill in the shaded cells, and the invoice totals will update."
-                "</div>"
-            )
+        unchecked_html = "".join(
+            f'<div class="alert warning">{html.escape(message)}</div>' for message in result.unchecked_day_messages
+        )
+        skipped_html = ""
+        if result.adjustment_messages:
+            adjustment_items = "".join(f"<li>{html.escape(message)}</li>" for message in result.adjustment_messages)
+            skipped_html += f"<h3>Adjusted Hours</h3><ul>{adjustment_items}</ul>"
+        if result.skipped_admin_messages:
+            skipped_items = "".join(f"<li>{html.escape(message)}</li>" for message in result.skipped_admin_messages)
+            skipped_html += f"<h3>Skipped Clinical Admin</h3><ul>{skipped_items}</ul>"
         result_html = (
             '<section class="panel results">'
-            "<h2>Generated Invoice</h2>"
-            f"{output_html}"
+            f"<h2>Generated {'Invoice' if len(result.invoices) == 1 else f'{len(result.invoices)} Invoices'}</h2>"
             f"{source_tab_html}"
-            f"<p>Built from <strong>{html.escape(result.options.template.name)}</strong>.</p>"
             f"<p>Matched {len(result.matched_shifts)} source shifts and added {len(result.added_admin_rows)} clinical admin rows.</p>"
-            f"{manual_time_banner}"
-            '<div class="table-wrap"><table><thead><tr>'
-            "<th>Date</th><th>Start</th><th>End</th><th>Mode</th><th>Schedule</th><th>Category</th><th>Notes</th>"
-            "</tr></thead><tbody>"
-            f"{''.join(rows)}"
-            "</tbody></table></div>"
+            f"{unchecked_html}"
+            f"{''.join(render_invoice_result(invoice) for invoice in result.invoices)}"
             f"{skipped_html}"
             "</section>"
         )
@@ -2298,6 +2515,14 @@ def render_form(
             f'<span><strong>{html.escape(template_name)}</strong>{badge}{status}<span class="template-meta">{html.escape(meta)}</span></span></span>'
             f'<a href="{download_url}">Download</a>'
             "</label>"
+        )
+    if SURGE_TEMPLATE.exists():
+        template_cards.append(
+            '<div class="template-option">'
+            f'<span><strong>{html.escape(SURGE_TEMPLATE.name)}</strong><span class="badge">FLEX Admission only</span>'
+            '<span class="template-meta">Always used for the separate GO Surge invoice, whatever is picked above.</span></span>'
+            f'<a href="/template-files/{quote(SURGE_TEMPLATE.name)}">Download</a>'
+            "</div>"
         )
     template_list_html = "".join(template_cards) or "<p>No templates are currently available. Upload one below to get started.</p>"
     invoice_panel = f"""
@@ -2360,12 +2585,11 @@ def render_form(
           <label class="check"><input type="checkbox" name="team_stretch_handover" value="1"{flag('team_stretch_handover')}><span>Team day stretch handover<span class="hint">1 h, 18:00&ndash;19:00, the day before your team days start and on the last day. Moves to 15:30&ndash;16:30 if you are on an evening shift then, or 22:00&ndash;23:00 if on VIRTUAL.</span></span></label>
           <label class="check"><input type="checkbox" name="day_call_prep" value="1"{flag('day_call_prep')}><span>Day call prep<span class="hint">06:00&ndash;06:30 before each *C day: printing day lists and billing sheets</span></span></label>
         </div>
-        <p class="hint">{ADMIN_MINUTES}-minute clinical admin: checking a box adds one {ADMIN_MINUTES}-minute entry after each shift of that type. After a night shift handover it follows the handover instead (07:15&ndash;07:30), noted as {ADMIN_AFTER_HANDOVER_NOTE}. If it would overlap another billed interval, it is skipped automatically.</p>
+        <p class="hint">{ADMIN_MINUTES}-minute clinical admin: checking a box adds one {ADMIN_MINUTES}-minute entry after each shift of that type. After a night shift handover it follows the handover instead (07:15&ndash;07:30), noted as {ADMIN_AFTER_HANDOVER_NOTE}. If it would overlap another billed interval, it is skipped automatically. FLEX Admission shifts cannot bill clinical admin.</p>
         <div class="checks">
           <label class="check"><input type="checkbox" name="clinical_admin_type" value="scheduled"{checked('scheduled')}>Scheduled / Team</label>
           <label class="check"><input type="checkbox" name="clinical_admin_type" value="evening"{checked('evening')}>Evening</label>
           <label class="check"><input type="checkbox" name="clinical_admin_type" value="overnight"{checked('overnight')}>Overnight</label>
-          <label class="check"><input type="checkbox" name="clinical_admin_type" value="daytime_admission"{checked('daytime_admission')}>Daytime Admission</label>
           <label class="check"><input type="checkbox" name="clinical_admin_type" value="admit"{checked('admit')}>ADMIT</label>
           <label class="check"><input type="checkbox" name="clinical_admin_type" value="virtual"{checked('virtual')}>VIRTUAL</label>
         </div>
@@ -2387,6 +2611,7 @@ def render_form(
     invoice_side_panel = result_html or (
         '<section class="panel"><h2>How It Works</h2>'
         "<p>The app reads the live Google Sheets schedule, matches your name or aliases for the selected half-month, fills the active invoice template, and saves the workbook into the local outputs folder.</p>"
+        "<p>If you worked any FLEX Admission shifts, you get two workbooks: your regular invoice, and a separate GO Surge invoice holding only those shifts.</p>"
         "<p><strong>You must enable editing and exit Protected View for the spreadsheet to work properly.</strong></p>"
         "<p>Use aliases when the master sheet uses abbreviations or a slightly different spelling for your name.</p>"
         "<p>This tool is intended for PAH hospitalists. Other sites may work, but they have not been tested yet.</p>"
@@ -2430,6 +2655,7 @@ def render_form(
         "<p>Both bundled workbooks stay here. Leaving the choice on <strong>Match the reporting period</strong> means an "
         "invoice for an earlier month still bills at the rates that applied then.</p>"
         "<p>Picking one workbook by hand, or uploading your own, overrides that for every period until you switch back.</p>"
+        "<p>FLEX Admission shifts always go on the separate GO Surge workbook, so these choices do not affect them.</p>"
         "<p>This is intended for PAH hospitalists. Other sites may work, but they have not been tested yet.</p>"
         "</section>"
     )
@@ -2498,10 +2724,10 @@ def render_form(
 
     advanced_side_panel = (
         '<section class="panel"><h2>Notes</h2>'
-        "<p>Day shift hours are used for regular team shifts (Team 1 through Team 9).</p>"
+        "<p>Day shift hours are used for regular team shifts, including Team 10.</p>"
         "<p>Day shift on-call hours apply only when the schedule entry is marked with <code>*C</code> after the name.</p>"
         "<p>Evening hours act as a fallback: if the schedule cell specifies a time range (e.g. <code>1700-2300</code>), that explicit range is used instead.</p>"
-        "<p>Daytime Admission, ADMIT and VIRTUAL shifts use these hours unless the cell itself specifies otherwise, "
+        "<p>FLEX Admission, ADMIT and VIRTUAL shifts use these hours unless the cell itself specifies otherwise, "
         "such as <code>Gu 0730-1100</code> for a part shift.</p>"
         "</section>"
     )
