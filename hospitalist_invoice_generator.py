@@ -2328,8 +2328,32 @@ def month_options(selected: int | None) -> str:
     return "\n".join(options)
 
 
-def render_invoice_result(invoice: InvoiceFile) -> str:
-    """One workbook on the results page: its download link, rows and warnings."""
+def render_invoice_download(invoice: InvoiceFile) -> str:
+    """One workbook's download link, and what to know before sending it in."""
+    output_html = ""
+    if invoice.output_path:
+        output_name = invoice.output_path.name
+        output_html = (
+            '<p class="success">'
+            f'Workbook ready: <a href="/outputs/{quote(output_name)}">{html.escape(output_name)}</a>'
+            "</p>"
+        )
+    reminder_html = f"<p>{html.escape(SURGE_INVOICE_REMINDER)}</p>" if invoice.kind == SURGE_INVOICE else ""
+    manual_time_banner = ""
+    if invoice.manual_time_messages:
+        manual_time_banner = (
+            '<div class="alert warning"><strong>'
+            f"{len(invoice.manual_time_messages)} highlighted row(s) still need start and end times."
+            "</strong> These are split shifts the schedule did not put hours against. "
+            "Open the workbook, fill in the shaded cells, and the invoice totals will update. "
+            "Do not enter time that another row already bills."
+            "</div>"
+        )
+    return f"<h3>{html.escape(invoice.title)}</h3>{output_html}{reminder_html}{manual_time_banner}"
+
+
+def render_invoice_rows(invoice: InvoiceFile) -> str:
+    """The rows one workbook bills, for checking on the results page."""
     rows = []
     for entry in invoice.rows:
         row_class = ' class="needs-time"' if entry.needs_manual_time else ""
@@ -2346,34 +2370,13 @@ def render_invoice_result(invoice: InvoiceFile) -> str:
             f"<td>{html.escape(entry.note or '')}</td>"
             "</tr>"
         )
-    output_html = ""
-    if invoice.output_path:
-        output_name = invoice.output_path.name
-        output_html = (
-            '<p class="success">'
-            f'Workbook ready: <a href="/outputs/{quote(output_name)}">{html.escape(output_name)}</a>'
-            "</p>"
-        )
-    reminder_html = f"<p>{html.escape(SURGE_INVOICE_REMINDER)}</p>" if invoice.kind == SURGE_INVOICE else ""
-    manual_time_banner = ""
     manual_time_html = ""
     if invoice.manual_time_messages:
-        manual_time_banner = (
-            '<div class="alert warning"><strong>'
-            f"{len(invoice.manual_time_messages)} highlighted row(s) still need start and end times."
-            "</strong> These are split shifts the schedule did not put hours against. "
-            "Open the workbook, fill in the shaded cells, and the invoice totals will update. "
-            "Do not enter time that another row already bills."
-            "</div>"
-        )
         manual_items = "".join(f"<li>{html.escape(message)}</li>" for message in invoice.manual_time_messages)
         manual_time_html = f"<h4>Split Shifts That Need Your Times</h4><ul>{manual_items}</ul>"
     return (
-        f"<h3>{html.escape(invoice.title)}</h3>"
-        f"{output_html}"
-        f"{reminder_html}"
+        f"<h3>{html.escape(invoice.title)} rows</h3>"
         f"<p>Built from <strong>{html.escape(invoice.template.name)}</strong>.</p>"
-        f"{manual_time_banner}"
         '<div class="table-wrap"><table><thead><tr>'
         "<th>Date</th><th>Start</th><th>End</th><th>Mode</th><th>Schedule</th><th>Category</th><th>Notes</th>"
         "</tr></thead><tbody>"
@@ -2474,10 +2477,12 @@ def render_form(
         result_html = (
             '<section class="panel results">'
             f"<h2>Generated {'Invoice' if len(result.invoices) == 1 else f'{len(result.invoices)} Invoices'}</h2>"
+            # Every download comes before any table, so a second one is not missed below a long list of rows.
+            f"{''.join(render_invoice_download(invoice) for invoice in result.invoices)}"
+            f"{unchecked_html}"
             f"{source_tab_html}"
             f"<p>Matched {len(result.matched_shifts)} source shifts and added {len(result.added_admin_rows)} clinical admin rows.</p>"
-            f"{unchecked_html}"
-            f"{''.join(render_invoice_result(invoice) for invoice in result.invoices)}"
+            f"{''.join(render_invoice_rows(invoice) for invoice in result.invoices)}"
             f"{skipped_html}"
             "</section>"
         )
